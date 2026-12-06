@@ -126,10 +126,15 @@
 <main>
   <div class="hero">
     <h2>Describe it. Get it in seconds.</h2>
-    <p>Text-to-image generation powered by FLUX.1-schnell — running on real GPUs on the Cloudflare edge.</p>
+    <p>Text-to-image with FLUX.1 & SDXL, plus voice transcription with Whisper — running on GPUs on the Cloudflare edge.</p>
   </div>
 
   <div class="composer">
+    <div class="row" style="margin:0 0 10px">
+      <div class="chips">
+        <button class="chip engine active" data-engine="fast">⚡ Image Engine · FLUX.1-schnell</button>
+      </div>
+    </div>
     <textarea id="prompt" placeholder="A neon-lit cyberpunk city street at night, rain reflections, cinematic…"></textarea>
     <div class="row">
       <div class="chips">
@@ -143,6 +148,20 @@
       <button class="gen" id="gen">⚡ Generate</button>
     </div>
     <div class="status" id="status"></div>
+  </div>
+
+  <div class="composer" style="margin-top:18px">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span style="font-weight:700;font-size:15px">🎙 Voice → Text</span>
+      <span style="font-size:12px;color:var(--muted)">Whisper-base · runs 100% in your browser · no server, no API key</span>
+    </div>
+    <div class="row">
+      <input type="file" id="audio-file" accept="audio/*" style="color:var(--muted);font-size:13px">
+      <button class="gen" id="trans" style="background:linear-gradient(135deg,#00e5ff,#7c5cff)">🎙 Transcribe</button>
+      <button class="gen" id="mic" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);box-shadow:none">⏺ Record</button>
+    </div>
+    <div class="status" id="t-status"></div>
+    <div id="t-result" style="display:none;background:var(--panel-2);border:1px solid var(--border);border-radius:12px;padding:14px;font-size:14px;line-height:1.6;margin-top:8px"></div>
   </div>
 
   <div class="gallery-label">Your creations <span id="count"></span></div>
@@ -161,7 +180,13 @@ const empty = document.getElementById('empty');
 const countEl = document.getElementById('count');
 const stepsEl = document.getElementById('steps');
 const stepsVal = document.getElementById('steps-val');
-let busy = false, n = 0;
+let busy = false, n = 0, engine = 'fast';
+
+document.querySelectorAll('.chip.engine').forEach(c => c.addEventListener('click', () => {
+  document.querySelectorAll('.chip.engine').forEach(x => x.classList.remove('active'));
+  c.classList.add('active');
+  engine = c.dataset.engine;
+}));
 
 stepsEl.addEventListener('input', () => stepsVal.textContent = stepsEl.value);
 document.querySelectorAll('.chip').forEach(c => c.addEventListener('click', () => {
@@ -203,7 +228,7 @@ async function generate() {
     const res = await fetch('/api/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: prompt, steps: parseInt(stepsEl.value, 10) })
+      body: JSON.stringify({ prompt: prompt, steps: parseInt(stepsEl.value, 10), engine: engine })
     });
     const data = await res.json();
     if (!res.ok || data.error) throw new Error(data.error || 'HTTP ' + res.status);
@@ -227,6 +252,90 @@ async function generate() {
 genBtn.addEventListener('click', generate);
 promptEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); generate(); }
+});
+
+const transBtn = document.getElementById('trans');
+const audioFile = document.getElementById('audio-file');
+const tStatus = document.getElementById('t-status');
+const tResult = document.getElementById('t-result');
+const micBtn = document.getElementById('mic');
+
+let asr = null, pipePromise = null;
+
+async function loadModel() {
+  if (asr) return asr;
+  if (!pipePromise) {
+    pipePromise = (async () => {
+      const { pipeline, env } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+      env.allowLocalModels = true;
+      env.allowRemoteModels = false;
+      env.localURL = '/models/';
+      asr = await pipeline('automatic-speech-recognition', 'onnx-community/whisper-base', {
+        dtype: 'q8',
+        progress_callback: (p) => {
+          if (p && p.status === 'progress' && p.total) {
+            const pct = Math.round((p.loaded / p.total) * 100);
+            tStatus.innerHTML = '<span class="spinner"></span>Downloading model — ' + p.file + ' ' + pct + '% (76 MB, first time only)';
+          }
+        }
+      });
+      return asr;
+    })();
+  }
+  return pipePromise;
+}
+
+async function decodeToMono16k(file) {
+  const buf = await file.arrayBuffer();
+  const ctx = new AudioContext({ sampleRate: 16000 });
+  const decoded = await ctx.decodeAudioData(buf);
+  return decoded.getChannelData(0);
+}
+
+transBtn.addEventListener('click', async () => {
+  const f = audioFile.files[0];
+  if (!f) { tStatus.innerHTML = '<span style="color:var(--accent)">Choose an audio file first</span>'; return; }
+  transBtn.disabled = true;
+  try {
+    await loadModel();
+    tStatus.innerHTML = '<span class="spinner"></span>Transcribing locally in your browser…';
+    const audio = await decodeToMono16k(f);
+    const out = await asr(audio, { chunk_length_s: 30, stride_length_s: 5 });
+    tResult.textContent = (out && out.text) || '(no speech detected)';
+    tResult.style.display = 'block';
+    tStatus.innerHTML = '<span style="color:var(--ok)">Done — whisper-base (ONNX q8, 76 MB) ran 100% in your browser</span>';
+  } catch (e) {
+    tStatus.innerHTML = '<span style="color:#ff6b6b">⚠ ' + e.message + '</span>';
+  } finally {
+    transBtn.disabled = false;
+  }
+});
+
+let mediaRec = null, recChunks = [];
+micBtn.addEventListener('click', async () => {
+  if (mediaRec && mediaRec.state === 'recording') {
+    mediaRec.stop();
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaRec = new MediaRecorder(stream);
+    recChunks = [];
+    mediaRec.ondataavailable = e => recChunks.push(e.data);
+    mediaRec.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      micBtn.textContent = '⏺ Record';
+      const blob = new Blob(recChunks, { type: mediaRec.mimeType || 'audio/webm' });
+      const dt = new DataTransfer();
+      dt.items.add(new File([blob], 'recording.webm', { type: blob.type }));
+      audioFile.files = dt.files;
+      transBtn.click();
+    };
+    mediaRec.start();
+    micBtn.textContent = '⏹ Stop & Transcribe';
+  } catch (e) {
+    tStatus.innerHTML = '<span style="color:#ff6b6b">⚠ Microphone unavailable: ' + e.message + '</span>';
+  }
 });
 </script>
 </body>

@@ -1,7 +1,7 @@
 import json
 import urllib.request
 
-WORKER_URL = "https://ai-image-worker.vultra-server.workers.dev/?format=json"
+WORKER_BASE = "https://ai-image-worker.vultra-server.workers.dev"
 
 
 def _json_response(status, body):
@@ -32,13 +32,17 @@ def handle_request(method, raw_body):
         if not prompt:
             return _json_response(400, {"error": "Missing 'prompt'"})
 
+        worker_route = (
+            "/sdxl?format=json" if payload.get("engine") == "sdxl" else "/?format=json"
+        )
         out_payload = json.dumps({
             "prompt": str(prompt)[:2000],
             "steps": int(payload.get("steps", 4)),
         }).encode()
 
         req = urllib.request.Request(
-            WORKER_URL, data=out_payload, method="POST",
+            WORKER_BASE + worker_route,
+            data=out_payload, method="POST",
             headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
         )
         with urllib.request.urlopen(req, timeout=90) as resp:
